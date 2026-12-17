@@ -13,16 +13,22 @@ without rewriting the macro at combat start. Bag changes during combat are
 handled after combat ends. Missing item data and tooltips are handled asynchronously,
 and macro writes are verified by reading the resulting body back.
 
-Healthstones and mana gems have priority over ordinary potions. Instant
-restoration amounts determine potion quality. Food and water are compared by
-restoration per second; conjured status and item ID break ties.
+The Macros tab of /pb defaults to Healthstones and Mana Gems first. Each
+combat action can instead favor potions, choose the highest instant restoration,
+accept only one type, or be turned off. Food and water can be turned off
+independently. Disabling updates to a whole macro leaves its contents intact.
+Food and water are ranked by restoration per second. Conjured items can be
+preferred over faster recovery or used to break ties. Smaller food stacks
+win remaining ties by default. Item ID is the final tiebreaker.
 
-The /pb panel offers an option to prefer Well Fed food when the buff is missing.
+The Food buffs tab offers an option to prefer Well Fed food when the buff is missing.
 Its Up/Down list orders Stamina, Strength, Agility, Intellect, Spirit, Spell power,
 Attack power and Healing. Buff foods are compared by stat amounts in that order,
 then regeneration. If the desired stat is unavailable, another available buff food
 is a fallback. With Well Fed present, plain food is preferred, with buff food as
 a fallback if no plain food exists. An unreadable aura is treated as unknown.
+The optional Save buff food setting excludes buff meals from both macros when
+Well Fed is active or unknown, including meals that restore mana.
 No aura inspection or macro editing happens in combat.
 
 English public tooltip benefit text supplies food stats. Unknown formulations

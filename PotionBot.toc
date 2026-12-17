@@ -1,8 +1,8 @@
 ## Interface: 16001, 110002, 40400, 11503
 ## Title: |cff69ccf0PotionBot|r
-## Notes: Two buttons: food and water out of combat, health and mana potions in combat. Prioritizes healthstones and mana gems.
+## Notes: Choose combat items, food and water for two macros. Open /pb to set priorities.
 ## Author: twids
-## Version: 5.5.2-forever-beta
+## Version: 5.6.0-forever-beta
 ## IconTexture: Interface\AddOns\PotionBot\logo.png
 ## SavedVariables: PotionBotVariables, PotionBotDiagnostics
 

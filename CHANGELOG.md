@@ -1,3 +1,10 @@
+## 5.6.0-forever-beta
+
+- Choose combat priorities separately for health and mana in the Macros tab of `/pb`. Prefer one type, compare restoration, limit selection to one type or turn off the combat action.
+- Toggle food and water separately, favor conjured meals and control the smaller food stack tiebreaker.
+- Add a Food buffs tab with the existing stat order and an option to save buff meals on both macros while Well Fed is active or unknown.
+- Keep previous defaults and saved preferences. Show the new choices in `/pb status` and record exclusions in diagnostics.
+
 ## 5.5.2-forever-beta
 
 - Treat missing, failing or restricted tooltip data as unavailable for that item;
