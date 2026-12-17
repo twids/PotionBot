@@ -15,14 +15,16 @@ NUM_BAG_SLOTS = 4
 function CreateFrame(kind, name, parent, template)
     assert(legacyTest or kind ~= 'GameTooltip', 'Must use tooltip data API')
     assert(template ~= 'InterfaceOptionsCheckButtonTemplate', 'Removed options template')
-    local frame = {}
+    local frame = {kind=kind, parent=parent, enabled=true, shown=true}
     function frame:RegisterEvent(event) end
     function frame:SetScript(event, callback) self[event] = callback end
-    function frame:Hide() end
-    function frame:Show() if self.OnShow then self.OnShow(self) end end
+    function frame:Hide() self.shown = false end
+    function frame:Show() self.shown = true; if self.OnShow then self.OnShow(self) end end
+    function frame:IsVisible() return self.shown and (not self.parent or self.parent:IsVisible()) end
     function frame:SetOwner() end
     function frame:ClearLines() end
-    function frame:SetPoint() end
+    function frame:SetPoint(...) self.anchor = {...} end
+    function frame:SetAllPoints(target) self.anchor = {target} end
     function frame:SetText(text) self.text = text end
     function frame:SetTextColor() end
     function frame:SetSize() end
@@ -32,7 +34,7 @@ function CreateFrame(kind, name, parent, template)
     function frame:HookScript(event, callback) self[event] = callback end
     function frame:CreateFontString(name, layer)
         assert(name == nil and layer == 'ARTWORK', 'FontString must be anonymous with valid layer')
-        return CreateFrame('FontString')
+        return CreateFrame('FontString', nil, self)
     end
     function frame:SetHyperlink(link)
         local id = tonumber(link:match('item:(%d+)'))
@@ -43,6 +45,22 @@ function CreateFrame(kind, name, parent, template)
     end
     frames[#frames+1] = frame
     return frame
+end
+function control(label, occurrence)
+    occurrence = occurrence or 1
+    for _, frame in ipairs(frames) do
+        if frame.text == label then
+            occurrence = occurrence - 1
+            if occurrence == 0 then return frame.kind == 'FontString' and frame.parent or frame end
+        end
+    end
+    error('Missing control: ' .. label)
+end
+function click(label, occurrence)
+    local frame = control(label, occurrence)
+    assert(frame:IsVisible() and frame.enabled and frame.anchor, 'Inaccessible control: ' .. label)
+    if frame.kind == 'CheckButton' then frame:SetChecked(not frame:GetChecked()) end
+    frame:OnClick()
 end
 C_Timer = {After = function(_, callback) timers[#timers+1] = callback end}
 function flush()
@@ -62,6 +80,7 @@ secret = {}
 C_Container = {
     GetContainerNumSlots = function(bag) return bag == 0 and #bags or 0 end,
     GetContainerItemID = function(_, slot) return bags[slot] end,
+    GetContainerItemInfo = function(_, slot) return {stackCount=items[bags[slot]].stackCount or 1} end,
     GetContainerItemLink = function(_, slot) return 'item:' .. bags[slot] end,
 }
 C_Item = {
@@ -207,6 +226,14 @@ bags = {117,159,858,2455}; fire('BAG_UPDATE_DELAYED'); flush()
 assert(macros.HealthPotionBot == '#showtooltip\n/use [combat] item:858; [nocombat] item:117')
 assert(macros.ManaPotionBot == '#showtooltip\n/use [combat] item:2455; [nocombat] item:159')
 assert(PotionBotDiagnostics.food == 117 and PotionBotDiagnostics.water == 159)
+items[90007] = {subclass=5, stackCount=2, lines={'Other Jerky', 'Use: Restores 61.2 health over 18 sec.'}}
+items[117].stackCount = 10
+bags = {117,90007,159,858,2455}; fire('BAG_UPDATE_DELAYED'); flush()
+assert(PotionBotDiagnostics.food == 90007, 'Prefer the smaller stack for equivalent food')
+items[90007].lines = {'Other Jerky', 'Use: Restores 30 health over 18 sec.'}
+fire('BAG_UPDATE_DELAYED'); flush()
+assert(PotionBotDiagnostics.food == 117, 'Restoration takes priority over stack size')
+bags = {117,159,858,2455}; fire('BAG_UPDATE_DELAYED'); flush()
 local preparedMacro = macros.HealthPotionBot
 combat = true; fire('PLAYER_REGEN_DISABLED'); flush()
 assert(macros.HealthPotionBot == preparedMacro, 'Combat condition must work without rewriting macro')
@@ -256,13 +283,16 @@ bags = {2888,90003,90004,90005}; fire('BAG_UPDATE_DELAYED'); flush()
 assert(PotionBotDiagnostics.food == 90005, 'With equal primary Stamina, Spirit is a tiebreaker before regeneration')
 assert(PotionBotDiagnostics.items[1].foodStats.strength == 1, 'Parse real Forever Strength tooltip without mistaking XP bonus for stats')
 assert(PotionBotDiagnostics.items[4].foodStats.spirit == 4 and PotionBotDiagnostics.items[4].foodStats.stamina == 4)
+assert(not control('Up'):IsVisible() and control('Food for health'):IsVisible())
+click('Food buffs')
+assert(control('Up'):IsVisible() and not control('Food for health'):IsVisible())
 local up, down = {}, {}
 for _, frame in ipairs(frames) do
     if frame.text == 'Up' then up[#up+1] = frame end
     if frame.text == 'Down' then down[#down+1] = frame end
 end
 assert(#up == 8 and #down == 8 and not up[1].enabled and not down[8].enabled)
-for position=5,2,-1 do up[position].OnClick() end -- Move Spirit to the top through the real GUI callbacks.
+for position=5,2,-1 do click('Up', position) end -- Move Spirit to the top through the real GUI callbacks.
 assert(PotionBotVariables.foodStatPriority[1] == 'spirit')
 assert(PotionBotDiagnostics.food == 90003, 'GUI priority edit immediately reselects the Spirit meal')
 local count = #frames; frames[2]:Show()
@@ -368,6 +398,94 @@ fire('BAG_UPDATE_DELAYED'); flush()
 assert(PotionBotDiagnostics.health == 118 and PotionBotDiagnostics.mana == 2455, 'Recover when tooltip becomes readable')
 ''')
 print('PASS: Isolated tooltip API errors, no partial rankings, bounded retries and recovery')
+
+lua.execute(r'''
+click('Macros')
+local db = PotionBotVariables
+assert(db.healthMode == 'specialFirst' and db.manaMode == 'specialFirst')
+assert(db.useFood and db.useWater and db.preferSmallFoodStacks and not db.preferConjuredMeals and not db.saveBuffFood)
+click('HealthPotionBot')
+assert(not control('>', 1).enabled and not control('Food for health').enabled and control('>', 2).enabled)
+SlashCmdList.PotionBot('enable'); flush()
+assert(control('HealthPotionBot'):GetChecked() and control('>', 1).enabled and control('Food for health').enabled)
+
+local function scan(...)
+    bags = {...}; fire('BAG_UPDATE_DELAYED'); flush()
+    assert(not PotionBotDiagnostics.lastError)
+end
+local function nextMode(mode, health, mana)
+    click('>', 1); click('>', 2)
+    assert(db.healthMode == mode and db.manaMode == mode, mode)
+    assert(PotionBotDiagnostics.health == health and PotionBotDiagnostics.mana == mana, mode)
+end
+items[90008] = {lines={'Use: Restores 90 health and 200 mana.'}}
+scan(5512,5514,90008)
+nextMode('potionFirst', 90008, 90008)
+scan(5512,5514)
+assert(PotionBotDiagnostics.health == 5512 and PotionBotDiagnostics.mana == 5514, 'First allows fallback')
+scan(90008,5512,5514)
+nextMode('strongest', 5512, 90008)
+nextMode('specialOnly', 5512, 5514)
+scan(90008)
+assert(macros.HealthPotionBot == '#showtooltip' and macros.ManaPotionBot == '#showtooltip', 'No potion fallback')
+assert(PotionBotDiagnostics.items[1].reason == 'excluded by combat settings')
+click('>', 1)
+assert(PotionBotDiagnostics.health == 90008 and PotionBotDiagnostics.mana == 0, 'Independent dual potion branches')
+click('>', 2)
+assert(PotionBotDiagnostics.mana == 90008)
+scan(5512,5514)
+assert(macros.HealthPotionBot == '#showtooltip' and macros.ManaPotionBot == '#showtooltip', 'No stone or gem fallback')
+scan(5512,5514,90008,117,159)
+nextMode('off', 0, 0)
+assert(macros.HealthPotionBot == '#showtooltip\n/use [nocombat] item:117')
+assert(macros.ManaPotionBot == '#showtooltip\n/use [nocombat] item:159')
+nextMode('specialFirst', 5512, 5514)
+combat = true
+click('<', 1); click('Water for mana')
+assert(db.healthMode == 'off' and not db.useWater)
+assert(macros.HealthPotionBot:find('item:5512') and macros.ManaPotionBot:find('item:159'), 'Wait for combat end')
+combat = false; fire('PLAYER_REGEN_ENABLED'); flush()
+assert(macros.HealthPotionBot == '#showtooltip\n/use [nocombat] item:117')
+assert(macros.ManaPotionBot == '#showtooltip\n/use [combat] item:5514')
+fire('ADDON_LOADED','PotionBot'); flush(); frames[2]:Show()
+assert(db.healthMode == 'off' and not control('Water for mana'):GetChecked() and db.foodStatPriority[1] == 'spirit')
+click('Food for health')
+assert(macros.HealthPotionBot == '#showtooltip' and PotionBotDiagnostics.water == 0)
+assert(PotionBotDiagnostics.items[4].reason == 'disabled by food and drink settings')
+click('Food for health'); click('Water for mana')
+
+items[90007].lines = items[117].lines
+scan(117,90007)
+assert(PotionBotDiagnostics.food == 90007)
+click('Use smaller food stacks first on a tie')
+assert(PotionBotDiagnostics.food == 117, 'Break ties by item ID when stack preference is off')
+items[90009] = {subclass=5, lines={'Conjured Item', 'Use: Restores 20 health and 30 mana over 18 sec.'}}
+scan(117,159,90009)
+assert(PotionBotDiagnostics.food == 117 and PotionBotDiagnostics.water == 159)
+click('Prefer conjured food and water over faster recovery')
+assert(PotionBotDiagnostics.food == 90009 and PotionBotDiagnostics.water == 90009)
+scan(90009,2888)
+assert(PotionBotDiagnostics.food == 2888, 'Buff food still takes precedence')
+
+click('Food buffs')
+click('Prefer buff food when Well Fed is missing')
+assert(not control('Up', 2).enabled and PotionBotDiagnostics.food == 90009)
+items[90010] = {subclass=5, lines={'Use: Restores 180 health and 360 mana over 18 sec. You will become well fed.'}}
+auras = {{name='Well Fed'}}; scan(90010)
+assert(PotionBotDiagnostics.food == 90010 and PotionBotDiagnostics.water == 90010)
+click('Save buff food while Well Fed or if its status is unknown')
+assert(macros.HealthPotionBot == '#showtooltip' and macros.ManaPotionBot == '#showtooltip')
+assert(PotionBotDiagnostics.saveBuffFood and PotionBotDiagnostics.items[1].reason == 'saving Well Fed food')
+auras = {{name=secret}}; scan(90010,117,159)
+assert(PotionBotDiagnostics.wellFed == 'unknown' and PotionBotDiagnostics.food == 117 and PotionBotDiagnostics.water == 159)
+auras = {}; fire('UNIT_AURA','player'); flush()
+assert(PotionBotDiagnostics.food == 90010 and PotionBotDiagnostics.water == 90010, 'Release saved meals when Well Fed expires')
+db.healthMode, db.useWater, db.saveBuffFood = 'invalid', 'yes', 1
+fire('ADDON_LOADED','PotionBot'); flush()
+assert(db.healthMode == 'specialFirst' and db.useWater == true and db.saveBuffFood == false)
+assert(not db.preferWellFedChecked and not db.preferSmallFoodStacks and db.preferConjuredMeals, 'Preserve valid toggles')
+''')
+print('PASS: Settings pages and callbacks, combat modes, meal choices, buff protection, saved preferences and combat deferral')
 
 print('PASS: Real Forever food stat text, shared stat values, primary/secondary ranking, GUI Up/Down callbacks, immediate reselection, reopening settings, saved priority validation and reload persistence')
 print('PASS: Health uses food, mana uses water, conditional Well Fed priority, buff gained/lost, preference disabled, secret aura and combat deferral')

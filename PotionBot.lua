@@ -1,6 +1,6 @@
 -- PotionBot: select bag consumables out of combat; the player activates the macros.
 local addonName = ... or "PotionBot"
-local VERSION = "5.5.2-forever-beta"
+local VERSION = "5.6.0-forever-beta"
 local PotionBot = CreateFrame("Frame")
 local pending, queued = false, false
 local healthPotionCurrent, manaPotionCurrent = 0, 0
@@ -43,11 +43,34 @@ local healthstones = {
 local seasonalMeals = { [20389]=true }
 local manaGems = { [5514]=true, [5513]=true, [8007]=true, [8008]=true }
 
+local toggleDefaults = {
+    healthPotionChecked=true, manaPotionChecked=true,
+    useFood=true, useWater=true, preferConjuredMeals=false, preferSmallFoodStacks=true,
+    preferWellFedChecked=true, saveBuffFood=false,
+}
+local combatModes = {
+    {key="specialFirst", health="Healthstones first", mana="Mana Gems first"},
+    {key="potionFirst", health="Healing potions first", mana="Mana potions first"},
+    {key="strongest", health="Most health restored", mana="Most mana restored"},
+    {key="specialOnly", health="Healthstones only", mana="Mana Gems only"},
+    {key="potionOnly", health="Healing potions only", mana="Mana potions only"},
+    {key="off", health="Off", mana="Off"},
+}
+local function CombatModeIndex(key)
+    for index, mode in ipairs(combatModes) do
+        if key == mode.key then return index end
+    end
+    return 1
+end
+
 local function InitializePotionBotDB()
     if type(PotionBotVariables) ~= "table" then PotionBotVariables = {} end
-    if PotionBotVariables.healthPotionChecked == nil then PotionBotVariables.healthPotionChecked = true end
-    if PotionBotVariables.manaPotionChecked == nil then PotionBotVariables.manaPotionChecked = true end
-    if PotionBotVariables.preferWellFedChecked == nil then PotionBotVariables.preferWellFedChecked = true end
+    for key, default in pairs(toggleDefaults) do
+        if type(PotionBotVariables[key]) ~= "boolean" then PotionBotVariables[key] = default end
+    end
+    for _, key in ipairs({"healthMode", "manaMode"}) do
+        PotionBotVariables[key] = combatModes[CombatModeIndex(PotionBotVariables[key])].key
+    end
     local order, seen = {}, {}
     if type(PotionBotVariables.foodStatPriority) == "table" then
         for _, key in ipairs(PotionBotVariables.foodStatPriority) do
@@ -142,10 +165,22 @@ end
 
 local function Better(candidate, current)
     if not current then return true end
-    if candidate.special ~= current.special then return candidate.special end
+    if candidate.preferred ~= current.preferred then return candidate.preferred end
     if candidate.amount ~= current.amount then return candidate.amount > current.amount end
     if candidate.conjured ~= current.conjured then return candidate.conjured end
+    if candidate.stackCount and current.stackCount and candidate.stackCount ~= current.stackCount then
+        return candidate.stackCount < current.stackCount
+    end
     return candidate.id < current.id
+end
+
+local function SelectCombatItem(current, id, amount, conjured, special, mode)
+    if mode == "off" or (mode == "specialOnly" and not special) or (mode == "potionOnly" and special) then
+        return current, false
+    end
+    local preferred = (mode == "specialFirst" and special) or (mode == "potionFirst" and not special)
+    local item = {id=id, amount=amount, preferred=preferred, conjured=conjured}
+    return Better(item, current) and item or current, true
 end
 
 local function FoodStats(text)
@@ -185,12 +220,46 @@ local function BetterBuffFood(candidate, current)
     return Better(candidate, current)
 end
 
+local function MealCandidates(entry, text, conjured, wellFed)
+    if not entry.health and not entry.mana then return end
+    entry.wellFedFood = text:find("well[%s%-]+fed") ~= nil
+    -- Check before splitting a combined meal so the mana macro cannot spend saved food.
+    if entry.wellFedFood and PotionBotDB.saveBuffFood and wellFed ~= "missing" then
+        entry.reason = "saving Well Fed food"
+        return
+    end
+
+    local food, water
+    local preferred = PotionBotDB.preferConjuredMeals and conjured
+    if entry.health and PotionBotDB.useFood then
+        food = {id=entry.id, amount=entry.health, preferred=preferred, conjured=conjured}
+        if PotionBotDB.preferSmallFoodStacks then
+            local info = C_Container.GetContainerItemInfo(entry.bag, entry.slot)
+            if info and IsPublic(info.stackCount) then food.stackCount = info.stackCount end
+        end
+        if entry.wellFedFood then
+            food.stats = FoodStats(text)
+            entry.foodStats = food.stats
+        end
+    end
+    if entry.mana and PotionBotDB.useWater then
+        water = {id=entry.id, amount=entry.mana, preferred=preferred, conjured=conjured}
+    end
+    if not food and not water then entry.reason = "disabled by food and drink settings" end
+    return food, water
+end
+
 local function ScanBags()
     NewReport()
     local bestHealth, bestMana, bestFood, bestWater, bestBuffFood, bestPlainFood
     local wellFed = WellFedState()
     report.wellFed, report.preferWellFed = wellFed, PotionBotDB.preferWellFedChecked
     report.foodStatPriority = PotionBotDB.foodStatPriority
+    report.healthMode, report.manaMode = PotionBotDB.healthMode, PotionBotDB.manaMode
+    report.useFood, report.useWater = PotionBotDB.useFood, PotionBotDB.useWater
+    report.preferConjuredMeals = PotionBotDB.preferConjuredMeals
+    report.preferSmallFoodStacks = PotionBotDB.preferSmallFoodStacks
+    report.saveBuffFood = PotionBotDB.saveBuffFood
     local level = UnitLevel("player")
     local bagSlots = NUM_BAG_SLOTS or (Constants and Constants.InventoryConstants and Constants.InventoryConstants.NumBagSlots) or 4
     for bag = 0, bagSlots do
@@ -235,29 +304,25 @@ local function ScanBags()
                             report.missingTooltips = report.missingTooltips + 1
                         end
                         if meal then
-                            if health then
-                                local item = {id=id, amount=health, special=false, conjured=conjured}
-                                entry.wellFedFood = text:find("well[%s%-]+fed") ~= nil
+                            local food, water = MealCandidates(entry, text, conjured, wellFed)
+                            if food then
                                 if entry.wellFedFood then
-                                    item.stats = FoodStats(text)
-                                    entry.foodStats = item.stats
-                                    if BetterBuffFood(item, bestBuffFood) then bestBuffFood = item end
-                                else
-                                    if Better(item, bestPlainFood) then bestPlainFood = item end
+                                    if BetterBuffFood(food, bestBuffFood) then bestBuffFood = food end
+                                elseif Better(food, bestPlainFood) then
+                                    bestPlainFood = food
                                 end
-                                if Better(item, bestFood) then bestFood = item end
+                                if Better(food, bestFood) then bestFood = food end
                             end
-                            if mana then
-                                local item = {id=id, amount=mana, special=false, conjured=conjured}
-                                if Better(item, bestWater) then bestWater = item end
+                            if water and Better(water, bestWater) then bestWater = water end
+                        elseif health or mana then
+                            local healthAllowed, manaAllowed
+                            if health and not gem then
+                                bestHealth, healthAllowed = SelectCombatItem(bestHealth, id, health, conjured, stone, PotionBotDB.healthMode)
                             end
-                        elseif health and not gem then
-                            local item = {id=id, amount=health, special=stone, conjured=conjured}
-                            if Better(item, bestHealth) then bestHealth = item end
-                        end
-                        if not meal and mana and not stone then
-                            local item = {id=id, amount=mana, special=gem, conjured=conjured}
-                            if Better(item, bestMana) then bestMana = item end
+                            if mana and not stone then
+                                bestMana, manaAllowed = SelectCombatItem(bestMana, id, mana, conjured, gem, PotionBotDB.manaMode)
+                            end
+                            if not healthAllowed and not manaAllowed then entry.reason = "excluded by combat settings" end
                         end
                     end
                 end
@@ -349,40 +414,81 @@ QueueUpdate = function()
     end)
 end
 
-local function OnCheckboxChanged(key, checked)
-    PotionBotDB[key] = checked
-    PotionBotVariables[key] = checked
-    SafeRun()
-end
-
 local panel = CreateFrame("Frame")
 panel.name = addonName
 panel:Hide()
-local optionCheckboxes, priorityRows = {}, {}
+local optionCheckboxes, modeRows, priorityRows = {}, {}, {}
 local panelBuilt = false
 
-local function createCheckbox(label, key)
-    local checkBox = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
-    checkBox:SetChecked(PotionBotDB[key])
-    checkBox:HookScript("OnClick", function(self)
-        local checked = self:GetChecked()
-        OnCheckboxChanged(key, checked)
-    end)
-    local text = checkBox:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
-    text:SetPoint("LEFT", checkBox, "RIGHT", 2, 0)
-    text:SetText(label)
-    optionCheckboxes[key] = checkBox
-    return checkBox
+local function ModeLabel(resource)
+    return combatModes[CombatModeIndex(PotionBotDB[resource .. "Mode"])][resource]
 end
 
 local function RefreshOptions()
     for key, checkbox in pairs(optionCheckboxes) do checkbox:SetChecked(PotionBotDB[key]) end
+    for resource, row in pairs(modeRows) do
+        local enabled = PotionBotDB[resource .. "PotionChecked"]
+        row.label:SetText(ModeLabel(resource))
+        row.previous:SetEnabled(enabled)
+        row.next:SetEnabled(enabled)
+        row.meal:SetEnabled(enabled)
+    end
     for index, row in ipairs(priorityRows) do
         local option = statByKey[PotionBotDB.foodStatPriority[index]]
         row.label:SetText(index .. ". " .. option.label)
-        row.up:SetEnabled(index > 1)
-        row.down:SetEnabled(index < #priorityRows)
+        row.up:SetEnabled(PotionBotDB.preferWellFedChecked and index > 1)
+        row.down:SetEnabled(PotionBotDB.preferWellFedChecked and index < #priorityRows)
     end
+end
+
+local function SetOption(key, value)
+    PotionBotDB[key] = value
+    SafeRun()
+    RefreshOptions()
+end
+
+local function Label(parent, text, x, y, font)
+    local label = parent:CreateFontString(nil, "ARTWORK", font or "GameFontHighlight")
+    label:SetPoint("TOPLEFT", x, -y)
+    label:SetText(text)
+    return label
+end
+
+local function Button(parent, text, x, y, width, onClick)
+    local button = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    button:SetSize(width, 22)
+    button:SetPoint("TOPLEFT", x, -y)
+    button:SetText(text)
+    button:SetScript("OnClick", onClick)
+    return button
+end
+
+local function Checkbox(parent, text, key, x, y)
+    local checkbox = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    checkbox:SetSize(28, 28)
+    checkbox:SetPoint("TOPLEFT", x, -y)
+    checkbox:HookScript("OnClick", function(self) SetOption(key, self:GetChecked() and true or false) end)
+    local label = checkbox:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    label:SetPoint("LEFT", checkbox, "RIGHT", 2, 0)
+    label:SetText(text)
+    optionCheckboxes[key] = checkbox
+    return checkbox
+end
+
+local function CombatRow(parent, resource, text, y, meal)
+    local key = resource .. "Mode"
+    local function Step(offset)
+        local index = (CombatModeIndex(PotionBotDB[key]) - 1 + offset) % #combatModes + 1
+        SetOption(key, combatModes[index].key)
+    end
+    Label(parent, text, 24, y + 4)
+    local label = parent:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    label:SetPoint("CENTER", parent, "TOPLEFT", 249, -y - 11)
+    modeRows[resource] = {
+        label=label, meal=meal,
+        previous=Button(parent, "<", 110, y, 30, function() Step(-1) end),
+        next=Button(parent, ">", 358, y, 30, function() Step(1) end),
+    }
 end
 
 local function MovePriority(index, offset)
@@ -394,48 +500,62 @@ local function MovePriority(index, offset)
     RefreshOptions()
 end
 
+local function BuildMacroOptions(page)
+    Label(page, "Update macros", 16, 54, "GameFontNormal")
+    Checkbox(page, "HealthPotionBot", "healthPotionChecked", 16, 72)
+    Checkbox(page, "ManaPotionBot", "manaPotionChecked", 226, 72)
+    Label(page, "Unchecked macros keep their current contents.", 20, 107, "GameFontHighlightSmall")
+
+    Label(page, "Out of combat", 16, 244, "GameFontNormal")
+    local food = Checkbox(page, "Food for health", "useFood", 16, 262)
+    local water = Checkbox(page, "Water for mana", "useWater", 226, 262)
+    Checkbox(page, "Prefer conjured food and water over faster recovery", "preferConjuredMeals", 16, 291)
+    Checkbox(page, "Use smaller food stacks first on a tie", "preferSmallFoodStacks", 16, 320)
+    Label(page, "Food buff priorities take precedence over recovery speed.", 20, 356, "GameFontHighlightSmall")
+
+    Label(page, "In combat", 16, 136, "GameFontNormal")
+    CombatRow(page, "health", "Health", 158, food)
+    CombatRow(page, "mana", "Mana", 186, water)
+    Label(page, 'Choose "first" to allow a fallback or "only" to limit the item type.', 20, 215, "GameFontHighlightSmall")
+    Label(page, "Changes made in combat apply when combat ends.", 20, 390, "GameFontHighlightSmall")
+end
+
+local function BuildBuffOptions(page)
+    Label(page, "Well Fed", 16, 54, "GameFontNormal")
+    Checkbox(page, "Prefer buff food when Well Fed is missing", "preferWellFedChecked", 16, 72)
+    Checkbox(page, "Save buff food while Well Fed or if its status is unknown", "saveBuffFood", 16, 101)
+    Label(page, "Saving buff food excludes it from both macros, even as a drink.", 20, 136, "GameFontHighlightSmall")
+    Label(page, "Food buff priority (highest first)", 16, 168, "GameFontNormal")
+    Label(page, "When you prefer buff food, higher stats win before recovery speed.", 20, 188, "GameFontHighlightSmall")
+    for index = 1, #statOptions do
+        local y = 210 + (index - 1) * 26
+        priorityRows[index] = {
+            label=Label(page, "", 24, y + 4),
+            up=Button(page, "Up", 205, y, 48, function() MovePriority(index, -1) end),
+            down=Button(page, "Down", 259, y, 58, function() MovePriority(index, 1) end),
+        }
+    end
+end
+
 panel:SetScript("OnShow", function()
     if panelBuilt then RefreshOptions(); return end
-    panelBuilt = true
-    local title = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightLarge")
-    title:SetPoint("TOPLEFT", 16, -16)
-    title:SetText(addonName)
+    local title = Label(panel, addonName, 16, 16, "GameFontHighlightLarge")
     title:SetTextColor(0.41, 0.8, 0.94)
-
-    local keysAndLabels = {
-        {key = "manaPotionChecked", label = "Mana: water out of combat, potion/gem in combat"},
-        {key = "healthPotionChecked", label = "Health: food out of combat, potion/stone in combat"},
-        {key = "preferWellFedChecked", label = "Prefer Well Fed food when the buff is missing"},
-    }
-
-    for index, data in ipairs(keysAndLabels) do
-        local checkBox = createCheckbox(data.label, data.key)
-        checkBox:SetPoint("TOPLEFT", 16, -44 - (index - 1) * 28)
+    local macros, buffs = CreateFrame("Frame", nil, panel), CreateFrame("Frame", nil, panel)
+    macros:SetAllPoints(panel)
+    buffs:SetAllPoints(panel)
+    local macroTab, buffTab
+    local function ShowPage(showBuffs)
+        if showBuffs then macros:Hide(); buffs:Show() else buffs:Hide(); macros:Show() end
+        macroTab:SetEnabled(showBuffs)
+        buffTab:SetEnabled(not showBuffs)
     end
-
-    local heading = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    heading:SetPoint("TOPLEFT", 16, -150)
-    heading:SetText("Food buff priority (highest first)")
-    local explanation = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    explanation:SetPoint("TOPLEFT", 16, -170)
-    explanation:SetText("Used when Well Fed is missing. Stronger stats win; then regeneration.")
-    for index = 1, #statOptions do
-        local position = index
-        local row = {}
-        row.label = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
-        row.label:SetPoint("TOPLEFT", 24, -202 - (index - 1) * 28)
-        row.up = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-        row.up:SetSize(48, 22)
-        row.up:SetPoint("TOPLEFT", 205, -198 - (index - 1) * 28)
-        row.up:SetText("Up")
-        row.up:SetScript("OnClick", function() MovePriority(position, -1) end)
-        row.down = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-        row.down:SetSize(48, 22)
-        row.down:SetPoint("LEFT", row.up, "RIGHT", 6, 0)
-        row.down:SetText("Down")
-        row.down:SetScript("OnClick", function() MovePriority(position, 1) end)
-        priorityRows[index] = row
-    end
+    macroTab = Button(panel, "Macros", 158, 13, 110, function() ShowPage(false) end)
+    buffTab = Button(panel, "Food buffs", 274, 13, 114, function() ShowPage(true) end)
+    BuildMacroOptions(macros)
+    BuildBuffOptions(buffs)
+    ShowPage(false)
+    panelBuilt = true
     RefreshOptions()
 end)
 
@@ -452,17 +572,26 @@ SLASH_PotionBot1 = "/pb"
 SLASH_PotionBot2 = "/pp"
 SLASH_PotionBot3 = "/potionbot"
 
+local function OnOff(value)
+    return value and "on" or "off"
+end
+
 local function ShowStatus()
-    Message(VERSION .. ": health item " .. healthPotionCurrent .. ", mana item " .. manaPotionCurrent)
-    Message("Out of combat: food item " .. foodCurrent .. ", water item " .. waterCurrent)
-    Message("Well Fed: " .. (report.wellFed or "unknown") ..
-        "; prefer buff food: " .. (PotionBotDB.preferWellFedChecked and "on" or "off"))
+    Message(VERSION .. "  Health macro " .. OnOff(PotionBotDB.healthPotionChecked) ..
+        ", mana macro " .. OnOff(PotionBotDB.manaPotionChecked))
+    Message("Health item " .. healthPotionCurrent .. " (" .. ModeLabel("health") ..
+        "), mana item " .. manaPotionCurrent .. " (" .. ModeLabel("mana") .. ")")
+    Message("Food " .. OnOff(PotionBotDB.useFood) .. " (item " .. foodCurrent ..
+        "), water " .. OnOff(PotionBotDB.useWater) .. " (item " .. waterCurrent .. ")")
+    Message("Prefer conjured meals " .. OnOff(PotionBotDB.preferConjuredMeals) ..
+        ", smaller food stacks on ties " .. OnOff(PotionBotDB.preferSmallFoodStacks))
+    Message("Well Fed " .. (report.wellFed or "unknown") ..
+        ", prefer buff food " .. OnOff(PotionBotDB.preferWellFedChecked) ..
+        ", save buff food " .. OnOff(PotionBotDB.saveBuffFood))
     local labels = {}
     for _, key in ipairs(PotionBotDB.foodStatPriority) do labels[#labels+1] = statByKey[key].label end
     Message("Food buff priority: " .. table.concat(labels, " > "))
-    Message("Health macro " .. (PotionBotDB.healthPotionChecked and "enabled" or "disabled") ..
-        "; mana macro " .. (PotionBotDB.manaPotionChecked and "enabled" or "disabled"))
-    if pending then Message("Update pending until combat ends.") end
+    if pending then Message(InCombatLockdown() and "Update pending until combat ends." or "Update pending.") end
     if report.lastError then Message("Last error: " .. report.lastError) end
 end
 
@@ -471,6 +600,7 @@ function SlashCmdList.PotionBot(input)
     if command == "status" then ShowStatus(); return end
     if command == "enable" then
         PotionBotDB.healthPotionChecked, PotionBotDB.manaPotionChecked = true, true
+        RefreshOptions()
         QueueUpdate(); Message("Both macros enabled."); return
     end
     if command == "scan" or command == "diagnose" then
